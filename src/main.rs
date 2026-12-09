@@ -824,6 +824,14 @@ type RegressResult = (
     Result<HashMap<regress::ModelKey, regress::History>, String>,
 );
 
+/// Animation cadence while a request is decoding: 30 FPS.
+const FRAME_EVERY: Duration = Duration::from_millis(33);
+/// Prefill moves whole chunks between polls; 20 FPS reads the same and
+/// costs a third less than the decode cadence.
+const PREFILL_FRAME: Duration = Duration::from_millis(50);
+/// Fastest full redraw while nothing is animating, on telemetry alone.
+const IDLE_DRAW: Duration = Duration::from_millis(200);
+
 /// How often the alert conditions are judged: often enough that the
 /// hold times mean what they say, rarely enough to cost nothing.
 const ALERT_EVERY: Duration = Duration::from_millis(250);
@@ -1441,12 +1449,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    let mut pending_draw = false;
+    let mut last_draw = Instant::now() - IDLE_DRAW;
     loop {
         tokio::task::yield_now().await;
         let mut rescan = false;
         let mut ui_changed = false;
+        let mut input_changed = false;
         if !headless && event::poll(Duration::from_millis(0))? {
             ui_changed = true;
+            input_changed = true;
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press && settings_form.is_some() {
                     let form = settings_form.as_mut().unwrap();
@@ -2227,15 +2239,32 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         // it (space) hands the idle screen back to the slow cadence.
         let camera_moving = view_mode == ViewMode::Landscape && !camera.settled();
         let active = now.duration_since(last_visual_activity) < Duration::from_secs(3);
+        // Decode animates tokens and heat; prefill only moves a progress
+        // bar between polls, so it runs at the slower cadence.
+        let frame_every = if slots
+            .iter()
+            .any(|s| s.perf.phase == crate::perf::Phase::Decode)
+        {
+            FRAME_EVERY
+        } else {
+            PREFILL_FRAME
+        };
         // With nothing else going on the camera only sways, a fraction of a
         // pixel a frame: one frame in three is as smooth and a third the work.
         let swaying = camera_moving && !camera.turning() && !active && !ui_changed;
         idle_frame = if swaying { (idle_frame + 1) % 3 } else { 0 };
-        if (!active && !camera_moving && !ui_changed) || idle_frame != 0 {
+        // Telemetry arrives up to ~10 times a second (GPUs at 200 ms, a
+        // server at 400 ms, alerts at 250 ms); a full frame for each is the
+        // idle cost of the dashboard. Coalesce them to IDLE_DRAW, but let a
+        // key or resize through at once.
+        pending_draw |= ui_changed;
+        let idle = !active && !camera_moving;
+        let due = input_changed || now.duration_since(last_draw) >= IDLE_DRAW;
+        if (idle && !pending_draw) || (idle && !due) || idle_frame != 0 {
             if !running && !done {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(33)).await;
+            tokio::time::sleep(frame_every).await;
             continue;
         }
 
@@ -2322,13 +2351,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         };
         if let Some(terminal) = terminal.as_mut() {
             renderer.render_frame(terminal, &dash);
+            last_draw = now;
+            pending_draw = false;
         }
         gpu_scroll = gpu_scroll.min(renderer.gpu_overflow.get());
 
         if !running && !done {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(33)).await;
+        tokio::time::sleep(frame_every).await;
     }
 
     if let Some(ex) = exporter.as_mut() {
